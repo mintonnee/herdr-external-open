@@ -1,0 +1,15 @@
+{
+  "name": "herdr-external-open",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Herdr's Files and Changes panels, opening files in their app and diffs in git difftool.",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/mintonnee/herdr-external-open.git" },
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test \"tests/**/*.test.*\"",
+    "sync": "node scripts/sync.mjs",
+    "remove": "node scripts/sync.mjs --remove"
+  }
+}
