@@ -7,16 +7,20 @@
 import { execFile } from 'node:child_process'
 import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
-import { CHANGES, FILES, patchChanges, patchFiles, patchLayout } from './patch.mjs'
+import { CHANGES, FILES, MENU, patchChanges, patchFiles, patchLayout } from './patch.mjs'
 
 const appHome = process.env.HERDR_APP_HOME ?? join(homedir(), '.config', 'herdr-app')
 const mods = join(appHome, 'mods')
 // Marks a folder as this script's, so it never overwrites someone else's.
 const MARKER = '.herdr-external-open'
 const APP_WRITTEN = new Set(['gpui-kit.d.ts', 'jsconfig.json'])
+
+// This repo's own mods, copied as they are.
+const ownMods = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'mods')
 
 const exists = path => stat(path).then(() => true, () => false)
 const flag = name => {
@@ -55,6 +59,19 @@ async function derive(herdrName, cloneName, patch) {
   console.log(`${cloneName}: derived from Herdr's ${herdrName} -> ${to}`)
 }
 
+async function copyOwn(name) {
+  const from = join(ownMods, name)
+  const to = join(mods, name)
+  if ((await exists(to)) && !(await exists(join(to, MARKER)))) {
+    throw new Error(`${to} exists and this script did not make it`)
+  }
+  await mkdir(to, { recursive: true })
+  await writeFile(join(to, MARKER), `copied from ${from}\n`)
+  const files = (await readdir(from, { withFileTypes: true })).filter(entry => entry.isFile() && !entry.name.startsWith('.') && !APP_WRITTEN.has(entry.name))
+  for (const file of files) await copyFile(join(from, file.name), join(to, file.name))
+  console.log(`${name}: copied -> ${to}`)
+}
+
 async function layoutPath() {
   const name = flag('--layout') ?? (await currentLayout())
   if (!name || !/^[\w.-]+$/.test(name)) {
@@ -87,7 +104,9 @@ try {
     await patchLayoutFile(true)
     await removeClone(FILES)
     await removeClone(CHANGES)
+    await removeClone(MENU)
   } else {
+    await copyOwn(MENU)
     await derive('files', FILES, patchFiles)
     await derive('changes', CHANGES, patchChanges)
     await patchLayoutFile(false)

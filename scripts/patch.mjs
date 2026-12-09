@@ -1,16 +1,21 @@
 // Derives `files-open` and `changes-open` from the Files and Changes mods
-// Herdr ships, changing only what a click on a file does:
-//   files-open    opens the file in the app the system gives it (`open`,
-//                 `xdg-open`, `start`), in place of the panel's preview
-//   changes-open  opens the file's diff in `git difftool`, beside the
-//                 panel's own diff
+// Herdr ships, changing what a click on a file does:
+//   files-open    a double-click opens the file in the app the system gives
+//                 it (`open`, `xdg-open`, `start`), in place of the panel's
+//                 preview
+//   changes-open  a click shows the diff in the panel; a double-click opens
+//                 it in `git difftool` too
+// and adding a right-click menu (the external-open-menu mod) to both.
 // On a space of another machine both keep Herdr's own behaviour. Herdr's mods
 // are read-only (replaced on every start), so these are clones, made again
 // from Herdr's current code on every sync. Each patch names the exact code it
 // replaces and refuses to run when Herdr's code no longer has it.
 
+import { readFileSync } from 'node:fs'
+
 export const FILES = 'files-open'
 export const CHANGES = 'changes-open'
+export const MENU = 'external-open-menu'
 const MARK = '// herdr-external-open:'
 
 function replaceOnce(source, anchor, replacement, mod) {
@@ -30,6 +35,32 @@ function addHelper(source, helper, mod) {
   return `${source.slice(0, end)}\n${helper}${source.slice(end)}`
 }
 
+// Opens the menu: the paths it offers are worked out here, where the panel's
+// root is known. The relative path is from the space's folder, else (a file
+// outside it) from the panel's root.
+const menuHelper = (alias) => `import { openOverlay as ${alias}Overlay, spaces as ${alias}Spaces, exec as ${alias}Exec } from "herdr";
+
+${MARK} a right-click opens the external-open-menu mod. git config
+// \`herdr.editor\` (read in the panel's folder, so a repo can set its own)
+// adds Open in editor, for this machine's files; a Changes row (change: its
+// path, status and fresh, and whether the repo has a HEAD) adds Open in difftool.
+function openFileMenu(root, path, on, gone, change = null) {
+  if (!root) return;
+  const abs = \`\${root.replace(/\\/+$/, "")}/\${path}\`;
+  const folder = (${alias}Spaces().find((s) => s.active)?.folder ?? "").replace(/\\/+$/, "");
+  const relative = folder && abs.startsWith(folder + "/") ? abs.slice(folder.length + 1) : path;
+  const local = !on && !gone;
+  const editor = local
+    ? ${alias}Exec("git", ["config", "--get", "herdr.editor"], { cwd: root }).then((r) => r.code === 0 ? r.stdout.trim() || null : null, () => null)
+    : Promise.resolve(null);
+  editor.then((editor) => {
+    const opens = (local ? (editor ? 3 : 2) : 0) + (change && !on ? 1 : 0);
+    ${alias}Overlay({ mod: "${MENU}", kind: "popup", width: 220, height: (opens + 3) * 31 + (opens ? 9 : 0) + 10,
+      props: { path: abs, relative, name: path.split("/").pop(), on: on ?? null, gone, editor, root, change } });
+  });
+}
+`
+
 const FILES_CLICK = '.on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))'
 
 const FILES_HELPER = `import { exec as openerExec, notify as openerNotify, window as openerWindow } from "herdr";
@@ -45,61 +76,46 @@ function openExternally(view, path, cx) {
   const fail = (why) => openerNotify({ title: "Cannot open " + path.split("/").pop(), body: why, level: "error" });
   openerExec(command, args).then((r) => { if (r.code !== 0) fail(r.stderr.trim() || \`\${command} exited with \${r.code}\`); }, (e) => fail(String(e)));
 }
+
+${MARK} a double-click opens a file outside; a click opens or closes a folder
+// (once, so a double-click on one leaves it open). On a space of another
+// machine a click previews the file, as in Herdr's Files.
+function clickFile(view, path, e, cx) {
+  if (view.on) { if (e.click_count === 1) view.show(path, cx); return; }
+  if (e.click_count === 2) openExternally(view, path, cx);
+}
 `
 
 export function patchFiles(source) {
   const out = replaceOnce(source, FILES_CLICK,
-    '.on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : openExternally(this, path, cx))', 'files')
-  return addHelper(out, FILES_HELPER, 'files').replaceAll('mods/files/', `mods/${FILES}/`)
+    '.on_click((e, cx) => entry.dir ? e.click_count === 1 && this.toggle(path, cx) : clickFile(this, path, e, cx))'
+    + '.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openFileMenu(this.root, path, this.on, false); })', 'files')
+  return addHelper(out, FILES_HELPER + menuHelper('menu'), 'files').replaceAll('mods/files/', `mods/${FILES}/`)
 }
 
 const CHANGES_CLICK = '.on_click((_e, cx) => this.pick(f.path, cx))'
 
-const CHANGES_HELPER = `import { exec as difftoolExec, notify as difftoolNotify } from "herdr";
+// mods/external-open-menu/difftool.js, inlined: the menu imports it, and
+// changes-open runs the same code.
+const DIFFTOOL = readFileSync(new URL('../mods/external-open-menu/difftool.js', import.meta.url), 'utf8')
+  .replace(/^\/\/.*\n(?:\/\/.*\n)*/, '').replace(/^export /gm, '')
 
-${MARK} a click shows the file's diff in the panel, as in Herdr's
-// Changes, and opens it in \`git difftool\` too (this machine's spaces only).
-// Both sides are files of the mod's own (\`--no-index\`): the old one from
-// HEAD (the index before a first commit), or an empty file of the same name
-// for an added, untracked or deleted file, where git would pass /dev/null and
-// a tool shows a file called "null". Git deletes nothing of these when the
-// tool returns, so the tool need not wait (\`code\` without \`--wait\`): git
-// config \`herdr.difftool\` names a tool for the mod alone, else diff.tool.
-async function difftoolArgs(f, hasHead, root, tool) {
-  const isNew = f.fresh || f.status === "A", isGone = f.status === "D";
-  const name = f.path.split("/").pop();
-  const made = await difftoolExec("sh", ["-c", 'd=$(mktemp -d) && mkdir "$d/a" "$d/b" && : > "$d/a/$1" && echo "$d"', "sh", name]);
-  if (made.code !== 0) throw new Error(made.stderr.trim() || "mktemp failed");
-  const dir = made.stdout.trim(), empty = \`\${dir}/a/\${name}\`, old = \`\${dir}/b/\${name}\`;
-  const base = ["difftool", "--no-prompt", ...(tool ? ["--tool", tool] : []), "--no-index", "--"];
-  if (isNew) return [...base, empty, f.path];
-  const shown = await difftoolExec("sh", ["-c", 'git show "$1" > "$2"', "sh", \`\${hasHead ? "HEAD" : ""}:\${f.path}\`, old], { cwd: root });
-  if (shown.code !== 0) throw new Error(shown.stderr.trim() || "git show failed");
-  return [...base, old, isGone ? empty : f.path];
-}
-
+const CHANGES_HELPER = `${DIFFTOOL}
+${MARK} a click shows the file's diff in the panel, as in Herdr's Changes;
+// a double-click opens it in \`git difftool\` too (this machine's spaces only).
 function openDifftool(view, f, cx) {
   if (view.open !== f.path) view.pick(f.path, cx);
-  const root = view.root, hasHead = view.hasHead;
-  if (view.on || !root) return;
-  const fail = (title, body) => difftoolNotify({ title, body, level: "error", timeout: 8000 });
-  (async () => {
-    const tool = await difftoolExec("git", ["config", "--get", "diff.tool"], { cwd: root });
-    const merge = tool.code === 0 ? tool : await difftoolExec("git", ["config", "--get", "merge.tool"], { cwd: root });
-    const own = await difftoolExec("git", ["config", "--get", "herdr.difftool"], { cwd: root });
-    if (own.code !== 0 && merge.code !== 0) { fail("Set a diff tool for git difftool", "git config --global diff.tool <tool>, e.g. vscode, opendiff, idea"); return; }
-    const args = await difftoolArgs(f, hasHead, root, own.code === 0 ? own.stdout.trim() : null);
-    const r = await difftoolExec("git", args, { cwd: root, timeout: 600000 });
-    // With --no-index, git's own exit says whether the files differ: 1 is a diff shown.
-    const isShown = r.code === 0 || (r.code === 1 && !r.stderr.trim());
-    if (!isShown) fail("git difftool failed", r.stderr.trim().split("\\n").slice(-2).join("\\n") || \`exit \${r.code}\`);
-  })().catch((e) => fail("git difftool failed", String(e)));
+  if (view.on || !view.root) return;
+  runDifftool(f, view.hasHead, view.root);
 }
 `
 
 export function patchChanges(source) {
-  const out = replaceOnce(source, CHANGES_CLICK, '.on_click((_e, cx) => openDifftool(this, f, cx))', 'changes')
-  return addHelper(out, CHANGES_HELPER, 'changes').replaceAll('mods/changes/', `mods/${CHANGES}/`)
+  const out = replaceOnce(source, CHANGES_CLICK,
+    '.on_click((e, cx) => e.click_count === 2 ? openDifftool(this, f, cx) : e.click_count === 1 && this.pick(f.path, cx))'
+    + '.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openFileMenu(this.root, f.path, this.on, f.status === "D",'
+    + ' { path: f.path, status: f.status, fresh: Boolean(f.fresh), hasHead: Boolean(this.hasHead) }); })', 'changes')
+  return addHelper(out, CHANGES_HELPER + menuHelper('menu'), 'changes').replaceAll('mods/changes/', `mods/${CHANGES}/`)
 }
 
 const SWAPS = { files: FILES, changes: CHANGES }
